@@ -1082,3 +1082,245 @@ def test_review_regressions_storage_provider_isolation_and_parsers(tmp_path: Pat
     )
     with pytest.raises(QuotaExceededError):
         bad_session.request_json("/v4/historical-odds", zero_quota=True)
+
+
+def test_relative_t_minus_asof_auto_closing_clv_and_canonical_filter(tmp_path: Path) -> None:
+    from t60_lab.contracts import FixtureRecord
+    from t60_lab.storage import write_silver_fixtures
+
+    silver_dir = tmp_path / "silver"
+    fixtures = [
+        FixtureRecord(
+            fixture_id="fx_day1",
+            provider_slug="oddspapi_historical",
+            league_code="B1",
+            kickoff_utc="2026-12-19T15:00:00Z",
+            home_team="Home A",
+            away_team="Away A",
+            status_id=2,
+            tournament_id=38,
+        ),
+        FixtureRecord(
+            fixture_id="fx_day2",
+            provider_slug="oddspapi_historical",
+            league_code="SP1",
+            kickoff_utc="2026-12-20T18:15:00Z",
+            home_team="Home B",
+            away_team="Away B",
+            status_id=2,
+            tournament_id=8,
+        ),
+    ]
+    write_silver_fixtures(silver_dir, fixtures, partition_date="2026-12-23")
+
+    def _mk_tick(
+        fid: str,
+        lg: str,
+        book: str,
+        out_k: str,
+        odds: float,
+        created: str,
+        avail: str,
+        active: bool = True,
+        delay: int = 0,
+    ) -> OddsTickRecord:
+        return OddsTickRecord(
+            provider_slug="oddspapi_historical",
+            fixture_id=fid,
+            league_code=lg,
+            market_id="101",
+            market_key="1x2",
+            line=None,
+            outcome_key=out_k,
+            bookmaker_slug=book,
+            bookmaker_name=book,
+            clone_of=None,
+            bookmaker_is_active=True,
+            decimal_odds=odds,
+            created_at_utc=created,
+            available_from_utc=avail,
+            bookmaker_changed_at_utc=None,
+            is_active=active,
+            is_suspended=not active,
+            feed_delay_sec=delay,
+        )
+
+    ticks: list[OddsTickRecord] = []
+    # Day 1 kickoff 15:00Z (T-60m = 14:00Z, T-1m = 14:59Z)
+    for out_k, pin_t90, soft_t90, pin_t5 in (
+        ("H", 1.80, 1.92, 1.72),
+        ("D", 3.60, 3.55, 3.70),
+        ("A", 4.50, 4.40, 4.80),
+    ):
+        ticks.append(
+            _mk_tick(
+                "fx_day1",
+                "B1",
+                "pinnacle+30",
+                out_k,
+                pin_t90,
+                "2026-12-19T13:30:00Z",
+                "2026-12-19T13:30:30Z",
+                delay=30,
+            )
+        )
+        ticks.append(
+            _mk_tick(
+                "fx_day1",
+                "B1",
+                "bet365",
+                out_k,
+                soft_t90,
+                "2026-12-19T13:30:00Z",
+                "2026-12-19T13:30:00Z",
+            )
+        )
+        ticks.append(
+            _mk_tick(
+                "fx_day1",
+                "B1",
+                "pinnacle+30",
+                out_k,
+                pin_t5,
+                "2026-12-19T14:55:00Z",
+                "2026-12-19T14:55:30Z",
+                delay=30,
+            )
+        )
+        ticks.append(
+            _mk_tick(
+                "fx_day1",
+                "B1",
+                "bet365",
+                out_k,
+                1.01,
+                "2026-12-19T17:00:00Z",
+                "2026-12-19T17:00:00Z",
+                active=False,
+            )
+        )
+
+    # Day 2 kickoff 18:15Z (T-60m = 17:15Z, T-1m = 18:14Z)
+    for out_k, pin_t90, soft_t90, pin_t5 in (
+        ("H", 1.75, 1.88, 1.68),
+        ("D", 3.70, 3.60, 3.80),
+        ("A", 4.80, 4.70, 5.00),
+    ):
+        ticks.append(
+            _mk_tick(
+                "fx_day2",
+                "SP1",
+                "pinnacle+30",
+                out_k,
+                pin_t90,
+                "2026-12-20T16:45:00Z",
+                "2026-12-20T16:45:30Z",
+                delay=30,
+            )
+        )
+        ticks.append(
+            _mk_tick(
+                "fx_day2",
+                "SP1",
+                "bet365",
+                out_k,
+                soft_t90,
+                "2026-12-20T16:45:00Z",
+                "2026-12-20T16:45:00Z",
+            )
+        )
+        ticks.append(
+            _mk_tick(
+                "fx_day2",
+                "SP1",
+                "pinnacle+30",
+                out_k,
+                pin_t5,
+                "2026-12-20T18:10:00Z",
+                "2026-12-20T18:10:30Z",
+                delay=30,
+            )
+        )
+        ticks.append(
+            _mk_tick(
+                "fx_day2",
+                "SP1",
+                "bet365",
+                out_k,
+                1.01,
+                "2026-12-20T20:15:00Z",
+                "2026-12-20T20:15:00Z",
+                active=False,
+            )
+        )
+
+    write_silver_odds_ticks(silver_dir, ticks, partition_date="2026-12-23")
+
+    asof = query_asof_odds(silver_dir, "T-60m", provider_slugs=["oddspapi_historical"])
+    assert asof.height == 12
+    assert set(asof["fixture_id"].to_list()) == {"fx_day1", "fx_day2"}
+    pin_h_t60 = {
+        r["fixture_id"]: r["decimal_odds"]
+        for r in asof.filter(
+            (pl.col("bookmaker_slug") == "pinnacle+30") & (pl.col("outcome_key") == "H")
+        ).to_dicts()
+    }
+    assert pin_h_t60 == {"fx_day1": pytest.approx(1.80), "fx_day2": pytest.approx(1.75)}
+
+    cfg = ExperimentConfig(
+        experiment_id="rel_t60_test",
+        decision_as_of_utc="T-60m",
+        variants=(
+            VariantConfig(
+                variant_id="fav_t60",
+                provider="oddspapi_historical",
+                strategy="b1a_fav_price_shop",
+                model="pinnacle_shin_worst_case",
+                odds_cap=2.00,
+                min_edge=0.0,
+            ),
+        ),
+    )
+    ledger_df, scorecard_df = run_ab_experiment(cfg, silver_dir)
+    assert ledger_df.height == 2
+    by_fx = {r["fixture_id"]: r for r in ledger_df.to_dicts()}
+    assert by_fx["fx_day1"]["decision_as_of_utc"] == "2026-12-19T14:00:00.000000Z"
+    assert by_fx["fx_day2"]["decision_as_of_utc"] == "2026-12-20T17:15:00.000000Z"
+    assert scorecard_df.to_dicts()[0]["mean_clv"] is not None
+    assert scorecard_df.to_dicts()[0]["mean_clv"] > 0.0
+
+    # canonical_markets_only drops non-canonical market_* props while keeping 1x2
+    raw_payload = {
+        "bookmakers": {
+            "pinnacle+30": {
+                "markets": {
+                    "101": {
+                        "outcomes": {
+                            "101": {
+                                "players": {
+                                    "0": [{"price": 1.85, "createdAt": "2026-12-19T13:00:00Z"}]
+                                }
+                            }
+                        }
+                    },
+                    "999999": {
+                        "outcomes": {
+                            "999999": {
+                                "players": {
+                                    "0": [{"price": 2.10, "createdAt": "2026-12-19T13:00:00Z"}]
+                                }
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    }
+    parsed_canon = parse_oddspapi_historical_odds(
+        raw_payload,
+        fixture_id="fx_day1",
+        league_code="B1",
+        provider_slug="oddspapi_historical",
+        canonical_markets_only=True,
+    )
+    assert {t.market_key for t in parsed_canon} == {"1x2"}

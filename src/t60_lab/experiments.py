@@ -39,7 +39,9 @@ from t60_lab.quant import (
     settle_totals_profit,
 )
 from t60_lab.storage import (
-    format_utc_iso,
+    format_cutoff_or_iso,
+    load_fixture_cutoffs,
+    parse_t_minus_minutes,
     query_asof_odds,
     shadow_orders_to_df,
     write_parquet_atomic,
@@ -101,7 +103,7 @@ def make_idempotency_key(
             market_key,
             line_str,
             outcome_key,
-            format_utc_iso(decision_as_of_utc),
+            format_cutoff_or_iso(decision_as_of_utc),
         )
     )
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
@@ -218,6 +220,7 @@ class PriceShopStrategy:
         max_pin_ratio: float = 1.25,
         kelly_fraction: float = 0.20,
         max_nav_cap: float = 0.02,
+        fixture_cutoffs: Mapping[str, str] | None = None,
     ) -> tuple[list[ShadowOrderRecord], StrategyDiagnostics]:
         if asof_df.height == 0:
             return [], StrategyDiagnostics()
@@ -319,6 +322,9 @@ class PriceShopStrategy:
                 if stake <= 0.0:
                     continue
 
+                eff_decision_utc = format_cutoff_or_iso(
+                    (fixture_cutoffs or {}).get(fixture_id, decision_as_of_utc)
+                )
                 idem_key = make_idempotency_key(
                     experiment_id=experiment_id,
                     variant_id=variant_id,
@@ -326,7 +332,7 @@ class PriceShopStrategy:
                     market_key=market_key,
                     line=line_val,
                     outcome_key=outcome_key,
-                    decision_as_of_utc=decision_as_of_utc,
+                    decision_as_of_utc=eff_decision_utc,
                 )
                 orders.append(
                     ShadowOrderRecord(
@@ -349,7 +355,7 @@ class PriceShopStrategy:
                         pin_odds=pin_o,
                         pin_ratio=best_odds / pin_o,
                         stake_units=stake,
-                        decision_as_of_utc=format_utc_iso(decision_as_of_utc),
+                        decision_as_of_utc=eff_decision_utc,
                         bookmaker_clone_of=best_row.get("clone_of"),
                         feed_delay_sec=int(best_row.get("feed_delay_sec") or 0),
                         status="SHADOW_PAPER",
@@ -568,6 +574,49 @@ def _compute_order_clv(
     return closing_line_value(order.odds_taken, p_close)
 
 
+def _derive_sharp_closing_probs(
+    close_df: pl.DataFrame,
+    model: ProbabilityModel,
+    sharp_book_slug: str = "pinnacle+30",
+) -> dict[tuple[str, str, float | None, str], float]:
+    """Devig sharp closing odds into ``(fixture_id, market_key, line, outcome) -> prob``."""
+    if close_df.height == 0:
+        return {}
+    groups: dict[tuple[str, str, float | None], list[dict[str, Any]]] = {}
+    for row in close_df.iter_rows(named=True):
+        m_key = str(row["market_key"])
+        line_raw = row["line"]
+        line_val = float(line_raw) if line_raw is not None else None
+        groups.setdefault((str(row["fixture_id"]), m_key, line_val), []).append(row)
+
+    probs_map: dict[tuple[str, str, float | None, str], float] = {}
+    for (fixture_id, market_key, line_val), rows in groups.items():
+        expected = _expected_outcomes_for_market(market_key)
+        if expected is None:
+            continue
+        sharp_rows: dict[str, dict[str, Any]] = {}
+        for ref_slug in (sharp_book_slug, "pinnacle+30", "pinnacle"):
+            candidate = {
+                str(r["outcome_key"]): r
+                for r in rows
+                if str(r["bookmaker_slug"]) == ref_slug
+                and r["decimal_odds"] is not None
+                and float(r["decimal_odds"]) > 1.0
+            }
+            if all(k in candidate for k in expected):
+                sharp_rows = candidate
+                break
+        if not sharp_rows:
+            continue
+        sharp_odds = [float(sharp_rows[k]["decimal_odds"]) for k in expected]
+        if not all(math.isfinite(o) and o > 1.0 for o in sharp_odds):
+            continue
+        fair_vec = model.fair_probs(sharp_odds)
+        for out_k, p_val in zip(expected, fair_vec, strict=True):
+            probs_map[(fixture_id, market_key, line_val, out_k)] = float(p_val)
+    return probs_map
+
+
 def run_ab_experiment(
     config: ExperimentConfig,
     silver_dir: Path,
@@ -589,7 +638,8 @@ def run_ab_experiment(
     cutoff = decision_as_of_utc or config.decision_as_of_utc
     if not cutoff:
         raise ValueError("decision_as_of_utc must be provided either via argument or config")
-    cutoff_iso = format_utc_iso(cutoff)
+    cutoff_spec = format_cutoff_or_iso(cutoff)
+    t_minus_min = parse_t_minus_minutes(cutoff_spec)
     cfg_hash = config.config_hash
     sha = git_sha or get_git_sha()
 
@@ -608,7 +658,7 @@ def run_ab_experiment(
         )
         raw_asof_df = query_asof_odds(
             silver_dir,
-            cutoff_iso,
+            cutoff_spec,
             dedupe_clones=False,
             exclude_suspended=variant.exclude_suspended,
             league_codes=variant.league_codes,
@@ -624,22 +674,42 @@ def run_ab_experiment(
             asof_df = raw_asof_df
             clones_filtered = 0
 
-        raw_orders, diag = strategy.evaluate(
-            asof_df,
-            model,
-            experiment_id=config.experiment_id,
-            variant_id=variant.variant_id,
-            provider_slug=variant.provider,
-            config_hash=cfg_hash,
-            git_sha=sha,
-            decision_as_of_utc=cutoff_iso,
-            sharp_book_slug=variant.sharp_book_slug,
-            odds_cap=variant.odds_cap,
-            min_edge=variant.min_edge,
-            max_pin_ratio=variant.max_pin_ratio,
-            kelly_fraction=variant.kelly_fraction,
-            max_nav_cap=variant.max_nav_cap,
-        )
+        eval_kwargs: dict[str, Any] = {
+            "experiment_id": config.experiment_id,
+            "variant_id": variant.variant_id,
+            "provider_slug": variant.provider,
+            "config_hash": cfg_hash,
+            "git_sha": sha,
+            "decision_as_of_utc": cutoff_spec,
+            "sharp_book_slug": variant.sharp_book_slug,
+            "odds_cap": variant.odds_cap,
+            "min_edge": variant.min_edge,
+            "max_pin_ratio": variant.max_pin_ratio,
+            "kelly_fraction": variant.kelly_fraction,
+            "max_nav_cap": variant.max_nav_cap,
+        }
+        if t_minus_min is not None and isinstance(strategy, PriceShopStrategy):
+            eval_kwargs["fixture_cutoffs"] = load_fixture_cutoffs(
+                silver_dir, t_minus_min, provider_slugs=provider_filter
+            )
+
+        raw_orders, diag = strategy.evaluate(asof_df, model, **eval_kwargs)
+
+        if closing_probs is not None:
+            eff_closing: Mapping[tuple[str, str, float | None, str], float] | None = closing_probs
+        elif t_minus_min is not None and t_minus_min > 1:
+            close_df = query_asof_odds(
+                silver_dir,
+                "T-1m",
+                dedupe_clones=True,
+                exclude_suspended=True,
+                league_codes=variant.league_codes,
+                market_keys=variant.market_keys,
+                provider_slugs=provider_filter,
+            )
+            eff_closing = _derive_sharp_closing_probs(close_df, model, variant.sharp_book_slug)
+        else:
+            eff_closing = None
 
         enriched_orders: list[ShadowOrderRecord] = []
         profits: list[float] = []
@@ -647,7 +717,7 @@ def run_ab_experiment(
         for order in raw_orders:
             fx_outcome = outcomes.get(order.fixture_id) if outcomes else None
             settled = _settle_order_profit(order, fx_outcome)
-            clv_val = _compute_order_clv(order, closing_probs)
+            clv_val = _compute_order_clv(order, eff_closing)
             enriched = ShadowOrderRecord(
                 idempotency_key=order.idempotency_key,
                 experiment_id=order.experiment_id,
