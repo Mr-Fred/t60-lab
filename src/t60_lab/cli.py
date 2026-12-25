@@ -25,6 +25,7 @@ from t60_lab.providers.oddspapi import (
     redact_api_key,
 )
 from t60_lab.registry import LINEUP_REGISTRY, ensure_builtins_registered
+from t60_lab.settlement import load_football_data_outcomes
 from t60_lab.storage import (
     PollManifest,
     QuotaExceededError,
@@ -355,7 +356,21 @@ def _cmd_ab_test(args: argparse.Namespace) -> int:
         # Safe mock default only when every variant targets mock data.
         cutoff = MOCK_DEFAULT_DECISION_UTC
 
-    outcomes = MockOddsProvider.mock_outcomes() if args.use_mock_outcomes else None
+    settlement_audit: dict[str, Any] | None = None
+    if args.use_mock_outcomes:
+        outcomes: dict[str, Any] | None = MockOddsProvider.mock_outcomes()
+    elif args.settle_football_data:
+        provider_slugs = sorted(
+            {v.provider for v in cfg.variants if v.provider and v.provider not in ("*", "all")}
+        ) or None
+        outcomes, settlement_audit = load_football_data_outcomes(
+            silver_dir,
+            cache_dir=silver_dir.parent / "reference",
+            provider_slugs=provider_slugs,
+            refresh=args.refresh_scores,
+        )
+    else:
+        outcomes = None
     ledger_df, scorecard_df = run_ab_experiment(
         cfg,
         silver_dir,
@@ -364,35 +379,33 @@ def _cmd_ab_test(args: argparse.Namespace) -> int:
         ledger_path=ledger_path,
     )
 
+    out_payload: dict[str, Any] = {
+        "experiment_id": cfg.experiment_id,
+        "config_hash": cfg.config_hash,
+        "ledger_rows": ledger_df.height,
+        "scorecard": scorecard_df.to_dicts(),
+    }
+    if settlement_audit is not None:
+        out_payload["settlement"] = settlement_audit
+
     if args.out:
         out_path = Path(args.out)
         if out_path.suffix.lower() == ".parquet":
             write_parquet_atomic(scorecard_df, out_path)
         else:
-            write_json_atomic(
-                {
-                    "experiment_id": cfg.experiment_id,
-                    "config_hash": cfg.config_hash,
-                    "ledger_rows": ledger_df.height,
-                    "scorecard": scorecard_df.to_dicts(),
-                },
-                out_path,
-            )
+            write_json_atomic(out_payload, out_path)
 
-    print(
-        json.dumps(
-            {
-                "experiment_id": cfg.experiment_id,
-                "config_hash": cfg.config_hash,
-                "decision_as_of_utc": cutoff,
-                "ledger_path": str(ledger_path),
-                "ledger_rows": ledger_df.height,
-                "scorecard": scorecard_df.to_dicts(),
-            },
-            indent=2,
-            sort_keys=True,
-        )
-    )
+    stdout_payload = {
+        "experiment_id": cfg.experiment_id,
+        "config_hash": cfg.config_hash,
+        "decision_as_of_utc": cutoff,
+        "ledger_path": str(ledger_path),
+        "ledger_rows": ledger_df.height,
+        "scorecard": scorecard_df.to_dicts(),
+    }
+    if settlement_audit is not None:
+        stdout_payload["settlement"] = settlement_audit
+    print(json.dumps(stdout_payload, indent=2, sort_keys=True))
     return 0
 
 
@@ -477,6 +490,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_ab.add_argument("--decision-as-of", default=None)
     p_ab.add_argument("--out", default=None)
     p_ab.add_argument("--use-mock-outcomes", action="store_true")
+    p_ab.add_argument(
+        "--settle-football-data",
+        action="store_true",
+        help="Fetch/cache free Football-Data.co.uk CSVs and settle shadow orders for realized ROI.",
+    )
+    p_ab.add_argument(
+        "--refresh-scores",
+        action="store_true",
+        help="Force re-download of cached Football-Data.co.uk score CSVs.",
+    )
     p_ab.set_defaults(func=_cmd_ab_test)
 
     p_stat = sub.add_parser(

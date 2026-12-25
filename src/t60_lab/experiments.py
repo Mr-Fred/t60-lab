@@ -847,8 +847,38 @@ def run_ab_experiment(
         if target.exists():
             existing = pl.read_parquet(target).cast(SHADOW_LEDGER_SCHEMA)
             if new_ledger_df.height > 0:
-                combined = pl.concat([existing, new_ledger_df], how="vertical").unique(
-                    subset=["idempotency_key"], keep="first"
+                existing_keys = set(existing["idempotency_key"].to_list())
+                backfill_rows = new_ledger_df.filter(
+                    pl.col("idempotency_key").is_in(list(existing_keys))
+                    & pl.col("settled_profit").is_not_null()
+                )
+                if backfill_rows.height > 0:
+                    bf_map = {
+                        str(r["idempotency_key"]): r
+                        for r in backfill_rows.select(
+                            "idempotency_key", "status", "settled_profit", "clv"
+                        ).iter_rows(named=True)
+                    }
+                    updated_rows: list[dict[str, Any]] = []
+                    for r in existing.iter_rows(named=True):
+                        k = str(r["idempotency_key"])
+                        if r.get("settled_profit") is None and k in bf_map:
+                            bf = bf_map[k]
+                            r["status"] = bf["status"]
+                            r["settled_profit"] = bf["settled_profit"]
+                            if r.get("clv") is None and bf["clv"] is not None:
+                                r["clv"] = bf["clv"]
+                        updated_rows.append(r)
+                    existing = pl.DataFrame(updated_rows, schema=SHADOW_LEDGER_SCHEMA)
+                appended = new_ledger_df.filter(
+                    ~pl.col("idempotency_key").is_in(list(existing_keys))
+                )
+                combined = (
+                    pl.concat([existing, appended], how="vertical").unique(
+                        subset=["idempotency_key"], keep="first"
+                    )
+                    if appended.height > 0
+                    else existing
                 )
             else:
                 combined = existing
