@@ -221,6 +221,9 @@ class PriceShopStrategy:
         kelly_fraction: float = 0.20,
         max_nav_cap: float = 0.02,
         fixture_cutoffs: Mapping[str, str] | None = None,
+        allowed_bookmakers: Sequence[str] | None = None,
+        excluded_bookmakers: Sequence[str] | None = None,
+        max_orders_per_fixture_market: int | None = None,
     ) -> tuple[list[ShadowOrderRecord], StrategyDiagnostics]:
         if asof_df.height == 0:
             return [], StrategyDiagnostics()
@@ -230,6 +233,21 @@ class PriceShopStrategy:
         if not math.isfinite(max_pin_ratio) or max_pin_ratio <= 0.0:
             raise ValueError(f"max_pin_ratio must be finite and > 0, got {max_pin_ratio!r}")
         eff_pin_ratio = float(max_pin_ratio)
+        if max_orders_per_fixture_market is not None and max_orders_per_fixture_market < 1:
+            raise ValueError(
+                "max_orders_per_fixture_market must be >= 1, "
+                f"got {max_orders_per_fixture_market!r}"
+            )
+        allowed_books = (
+            {b.strip() for b in allowed_bookmakers if b and b.strip()}
+            if allowed_bookmakers is not None
+            else None
+        )
+        excluded_books = (
+            {b.strip() for b in excluded_bookmakers if b and b.strip()}
+            if excluded_bookmakers is not None
+            else set()
+        )
 
         # Group rows by (fixture_id, market_key, line)
         groups: dict[tuple[str, str, float | None], list[dict[str, Any]]] = {}
@@ -289,6 +307,11 @@ class PriceShopStrategy:
                 best_odds = -1.0
                 for r in rows:
                     if str(r["outcome_key"]) != outcome_key:
+                        continue
+                    book_slug = str(r["bookmaker_slug"])
+                    if allowed_books is not None and book_slug not in allowed_books:
+                        continue
+                    if book_slug in excluded_books:
                         continue
                     if not r.get("is_active", True) or r.get("is_suspended", False):
                         suspended_count += 1
@@ -361,6 +384,24 @@ class PriceShopStrategy:
                         status="SHADOW_PAPER",
                     )
                 )
+
+        if max_orders_per_fixture_market is not None and orders:
+            grouped_orders: dict[tuple[str, str], list[ShadowOrderRecord]] = {}
+            for order in orders:
+                grouped_orders.setdefault((order.fixture_id, order.market_key), []).append(order)
+            capped_orders: list[ShadowOrderRecord] = []
+            for key in sorted(grouped_orders):
+                ranked = sorted(
+                    grouped_orders[key],
+                    key=lambda o: (
+                        -o.edge,
+                        o.line if o.line is not None else 0.0,
+                        o.outcome_key,
+                        o.bookmaker_slug,
+                    ),
+                )
+                capped_orders.extend(ranked[:max_orders_per_fixture_market])
+            orders = capped_orders
 
         return orders, StrategyDiagnostics(
             clone_filtered_count=clone_count,
@@ -450,6 +491,9 @@ class VariantConfig:
     max_nav_cap: float = 0.02
     market_keys: tuple[str, ...] | None = None
     league_codes: tuple[str, ...] | None = None
+    allowed_bookmakers: tuple[str, ...] | None = None
+    excluded_bookmakers: tuple[str, ...] | None = None
+    max_orders_per_fixture_market: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -500,6 +544,14 @@ def load_experiment_config(path: Path) -> ExperimentConfig:
             raise ValueError(f"Invalid variant entry: {item!r}")
         m_keys = item.get("market_keys")
         l_codes = item.get("league_codes")
+        allow_b = item.get("allowed_bookmakers")
+        excl_b = item.get("excluded_bookmakers")
+        max_per_fm_raw = item.get("max_orders_per_fixture_market")
+        max_per_fm = int(max_per_fm_raw) if max_per_fm_raw is not None else None
+        if max_per_fm is not None and max_per_fm < 1:
+            raise ValueError(
+                f"max_orders_per_fixture_market must be >= 1, got {max_per_fm!r}"
+            )
         variants.append(
             VariantConfig(
                 variant_id=str(item["variant_id"]),
@@ -517,6 +569,9 @@ def load_experiment_config(path: Path) -> ExperimentConfig:
                 max_nav_cap=float(item.get("max_nav_cap", 0.02)),
                 market_keys=tuple(str(x) for x in m_keys) if m_keys else None,
                 league_codes=tuple(str(x) for x in l_codes) if l_codes else None,
+                allowed_bookmakers=tuple(str(x) for x in allow_b) if allow_b is not None else None,
+                excluded_bookmakers=tuple(str(x) for x in excl_b) if excl_b is not None else None,
+                max_orders_per_fixture_market=max_per_fm,
             )
         )
     return ExperimentConfig(
@@ -688,10 +743,14 @@ def run_ab_experiment(
             "kelly_fraction": variant.kelly_fraction,
             "max_nav_cap": variant.max_nav_cap,
         }
-        if t_minus_min is not None and isinstance(strategy, PriceShopStrategy):
-            eval_kwargs["fixture_cutoffs"] = load_fixture_cutoffs(
-                silver_dir, t_minus_min, provider_slugs=provider_filter
-            )
+        if isinstance(strategy, PriceShopStrategy):
+            eval_kwargs["allowed_bookmakers"] = variant.allowed_bookmakers
+            eval_kwargs["excluded_bookmakers"] = variant.excluded_bookmakers
+            eval_kwargs["max_orders_per_fixture_market"] = variant.max_orders_per_fixture_market
+            if t_minus_min is not None:
+                eval_kwargs["fixture_cutoffs"] = load_fixture_cutoffs(
+                    silver_dir, t_minus_min, provider_slugs=provider_filter
+                )
 
         raw_orders, diag = strategy.evaluate(asof_df, model, **eval_kwargs)
 

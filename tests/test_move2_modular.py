@@ -1324,3 +1324,136 @@ def test_relative_t_minus_asof_auto_closing_clv_and_canonical_filter(tmp_path: P
         canonical_markets_only=True,
     )
     assert {t.market_key for t in parsed_canon} == {"1x2"}
+
+
+def test_variant_bookmaker_filters_and_per_match_market_cap(tmp_path: Path) -> None:
+    from t60_lab.contracts import FixtureRecord
+    from t60_lab.storage import write_silver_fixtures
+
+    silver_dir = tmp_path / "silver"
+    write_silver_fixtures(
+        silver_dir,
+        [
+            FixtureRecord(
+                fixture_id="fx_cap_1",
+                provider_slug="oddspapi_historical",
+                league_code="B1",
+                kickoff_utc="2026-12-20T18:00:00Z",
+                home_team="Home X",
+                away_team="Away X",
+                status_id=2,
+                tournament_id=38,
+            )
+        ],
+        partition_date="2026-12-23",
+    )
+
+    def _tick(
+        m_key: str,
+        line: float | None,
+        out_k: str,
+        book: str,
+        odds: float,
+    ) -> OddsTickRecord:
+        return OddsTickRecord(
+            provider_slug="oddspapi_historical",
+            fixture_id="fx_cap_1",
+            league_code="B1",
+            market_id="101" if m_key == "1x2" else "1068",
+            market_key=m_key,
+            line=line,
+            outcome_key=out_k,
+            bookmaker_slug=book,
+            bookmaker_name=book,
+            clone_of=None,
+            bookmaker_is_active=True,
+            decimal_odds=odds,
+            created_at_utc="2026-12-20T16:30:00Z",
+            available_from_utc="2026-12-20T16:30:30Z",
+            bookmaker_changed_at_utc=None,
+            is_active=True,
+            is_suspended=False,
+            feed_delay_sec=30 if book == "pinnacle+30" else 0,
+        )
+
+    ticks: list[OddsTickRecord] = []
+    # 1X2 where 1xbet > bet365 > unibet > Pinnacle fair
+    for out_k, pin_o, xb_o, b365_o, uni_o in (
+        ("H", 1.80, 1.98, 1.92, 1.89),
+        ("D", 3.60, 3.50, 3.55, 3.50),
+        ("A", 4.60, 4.40, 4.50, 4.45),
+    ):
+        ticks.append(_tick("1x2", None, out_k, "pinnacle+30", pin_o))
+        ticks.append(_tick("1x2", None, out_k, "1xbet", xb_o))
+        ticks.append(_tick("1x2", None, out_k, "bet365", b365_o))
+        ticks.append(_tick("1x2", None, out_k, "unibet", uni_o))
+
+    # Three qualifying AH lines on the same match (-0.5 has highest edge)
+    for line, pin_h, pin_a, soft_h in (
+        (-0.25, 1.90, 2.00, 2.02),
+        (-0.50, 1.90, 2.00, 2.15),
+        (-0.75, 1.90, 2.00, 2.06),
+    ):
+        ticks.append(_tick("ah", line, "H", "pinnacle+30", pin_h))
+        ticks.append(_tick("ah", line, "A", "pinnacle+30", pin_a))
+        ticks.append(_tick("ah", line, "H", "bet365", soft_h))
+        ticks.append(_tick("ah", line, "A", "bet365", 1.90))
+
+    write_silver_odds_ticks(silver_dir, ticks, partition_date="2026-12-23")
+
+    cfg = ExperimentConfig(
+        experiment_id="robust_controls_test",
+        decision_as_of_utc="T-60m",
+        variants=(
+            VariantConfig(
+                variant_id="fav_all",
+                provider="oddspapi_historical",
+                strategy="b1a_fav_price_shop",
+                odds_cap=2.00,
+            ),
+            VariantConfig(
+                variant_id="fav_no_1xbet",
+                provider="oddspapi_historical",
+                strategy="b1a_fav_price_shop",
+                odds_cap=2.00,
+                excluded_bookmakers=("1xbet",),
+            ),
+            VariantConfig(
+                variant_id="fav_bet365_only",
+                provider="oddspapi_historical",
+                strategy="b1a_fav_price_shop",
+                odds_cap=2.00,
+                allowed_bookmakers=("bet365",),
+            ),
+            VariantConfig(
+                variant_id="ah_all",
+                provider="oddspapi_historical",
+                strategy="b1c_ah_price_shop",
+            ),
+            VariantConfig(
+                variant_id="ah_cap1",
+                provider="oddspapi_historical",
+                strategy="b1c_ah_price_shop",
+                max_orders_per_fixture_market=1,
+            ),
+        ),
+    )
+    ledger_df, _ = run_ab_experiment(cfg, silver_dir)
+    by_var = {v: ledger_df.filter(pl.col("variant_id") == v).to_dicts() for v in (
+        "fav_all", "fav_no_1xbet", "fav_bet365_only", "ah_all", "ah_cap1"
+    )}
+    assert by_var["fav_all"][0]["bookmaker_slug"] == "1xbet"
+    assert by_var["fav_no_1xbet"][0]["bookmaker_slug"] == "bet365"
+    assert by_var["fav_bet365_only"][0]["bookmaker_slug"] == "bet365"
+    assert by_var["fav_bet365_only"][0]["pin_odds"] == pytest.approx(1.80)
+    assert len(by_var["ah_all"]) == 3
+    assert len(by_var["ah_cap1"]) == 1
+    assert by_var["ah_cap1"][0]["line"] == pytest.approx(-0.50)
+
+    live_cfg = load_experiment_config(REPO_ROOT / "config" / "experiments" / "move2_live_7d.toml")
+    assert len(live_cfg.variants) == 11
+    live_map = {v.variant_id: v for v in live_cfg.variants}
+    assert live_map["b1a_fav_no_1xbet"].excluded_bookmakers == ("1xbet",)
+    assert live_map["b1c_ah_1per_match"].max_orders_per_fixture_market == 1
+    assert live_map["b1c_ah_1per_match_no_1xbet"].excluded_bookmakers == ("1xbet",)
+    assert live_map["b1c_ah_1per_match_no_1xbet"].max_orders_per_fixture_market == 1
