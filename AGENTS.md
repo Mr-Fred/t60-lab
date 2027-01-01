@@ -7,6 +7,9 @@ Thin project config governed by `harness-builder`.
 - **Stack:** `python`
 - **Test:** `uv run pytest -q`
 - **Lint:** `uv run ruff check .`
+- **Loop:** `tpm-griller-ztv` (TPM -> Socratic Griller -> Zero-Trust Spec/Git Gate -> Adaptive 1-Agent or Parallel Swarm -> Execution-Grounded Zero-Trust Audit)
+- **Architecture:** `modular`
+- **Project TPM:** `@t60-lab-tpm`
 
 ## On-Demand Reference
 - `.agents/PROJECT_STRUCTURE.md` — architecture map

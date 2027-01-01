@@ -47,5 +47,13 @@
     "mode": "advisory",
     "design_dir": "docs/designs",
     "plan_dir": "docs/plans"
-  }
+  },
+  "preferences": {
+    "loop": "tpm-griller-ztv",
+    "architecture": "modular",
+    "enable_project_tpm": true
+  },
+  "managed_artifacts": [
+    ".agents/agents/t60-lab-tpm/agent.md"
+  ]
 }
