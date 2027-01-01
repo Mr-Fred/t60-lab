@@ -660,6 +660,9 @@ class _OddsPapiSession:
                         continue
                     except ValueError:
                         pass
+                if attempt < self._max_retries_429:
+                    self._sleep(5.0 * (attempt + 1))
+                    continue
                 raise QuotaExceededError(redact_api_key(f"OddsPapi 429 rate limited on {endpoint}"))
 
             if resp.status_code >= 400:

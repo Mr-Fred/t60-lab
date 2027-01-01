@@ -316,3 +316,41 @@ def test_oddspapi_transient_timeout_retries_cleanly() -> None:
         failing.request_json("/v4/historical-odds", zero_quota=True)
     assert "SUPER_SECRET_KEY" not in str(exc_info.value)
     assert "REDACTED" in str(exc_info.value)
+
+
+def test_oddspapi_headerless_transient_429_retries_while_limit_exceeded_fails_fast() -> None:
+    from t60_lab.storage import QuotaExceededError
+
+    calls = [0]
+    sleeps: list[float] = []
+
+    def transient_429_handler(request: httpx.Request) -> httpx.Response:
+        calls[0] += 1
+        if calls[0] == 1:
+            return httpx.Response(429, json={"error": "rate_limited"})
+        return httpx.Response(200, json={"bookmakers": {}})
+
+    session = _OddsPapiSession(
+        api_key="SUPER_SECRET_KEY",
+        client=httpx.Client(transport=httpx.MockTransport(transient_429_handler)),
+        sleep_fn=sleeps.append,
+    )
+    payload, status, _ = session.request_json("/v4/historical-odds", zero_quota=True)
+    assert status == 200
+    assert payload == {"bookmakers": {}}
+    assert calls[0] == 2
+    assert any(math.isclose(s, 5.0, abs_tol=1e-6) for s in sleeps)
+
+    hard_sleeps: list[float] = []
+
+    def hard_limit_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, json={"code": "REQUEST_LIMIT_EXCEEDED"})
+
+    hard_session = _OddsPapiSession(
+        api_key="SUPER_SECRET_KEY",
+        client=httpx.Client(transport=httpx.MockTransport(hard_limit_handler)),
+        sleep_fn=hard_sleeps.append,
+    )
+    with pytest.raises(QuotaExceededError):
+        hard_session.request_json("/v4/historical-odds", zero_quota=True)
+    assert hard_sleeps == []

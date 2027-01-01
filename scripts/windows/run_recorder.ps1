@@ -44,16 +44,24 @@ $LogFile = Join-Path $LogDir ("recorder_" + (Get-Date -Format "yyyy-MM-dd") + ".
 Push-Location $RepoRoot
 try {
     $exitCode = 0
-    & $PythonExe -m t60_lab.cli record `
-        --mode $Mode `
-        --data-dir $DataDir `
-        --leagues $Leagues `
-        --quota-stop-pct $QuotaStopPct `
-        --live-league $LiveLeague `
-        --lineup-provider $LineupProvider `
-        --historical-lookback-days $HistoricalLookbackDays *>&1 |
-        Tee-Object -FilePath $LogFile -Append
-    $exitCode = $LASTEXITCODE
+    $prevErrorAction = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $PythonExe -m t60_lab.cli record `
+            --mode $Mode `
+            --data-dir $DataDir `
+            --leagues $Leagues `
+            --quota-stop-pct $QuotaStopPct `
+            --live-league $LiveLeague `
+            --lineup-provider $LineupProvider `
+            --historical-lookback-days $HistoricalLookbackDays 2>&1 |
+            ForEach-Object { "$_" } |
+            Tee-Object -FilePath $LogFile -Append
+        $exitCode = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $prevErrorAction
+    }
     if ($exitCode -ne 0) {
         exit $exitCode
     }
