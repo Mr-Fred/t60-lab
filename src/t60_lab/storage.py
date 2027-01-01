@@ -73,6 +73,53 @@ def add_seconds_utc_iso(value: str | dt.datetime, seconds: int | float) -> str:
     return ts.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+_T_MINUS_RE = re.compile(r"^T-(\d+)m$", re.IGNORECASE)
+
+
+def parse_t_minus_minutes(spec: str | dt.datetime) -> int | None:
+    """Parse relative kickoff cutoff specs like ``'T-60m'`` into minutes."""
+    if not isinstance(spec, str):
+        return None
+    match = _T_MINUS_RE.match(spec.strip())
+    return int(match.group(1)) if match else None
+
+
+def format_cutoff_or_iso(value: str | dt.datetime) -> str:
+    """Normalize either a relative ``'T-Nm'`` spec or an absolute UTC timestamp."""
+    t_minus = parse_t_minus_minutes(value)
+    if t_minus is not None:
+        return f"T-{t_minus}m"
+    return format_utc_iso(value)
+
+
+def load_fixture_cutoffs(
+    silver_dir: Path,
+    t_minus_minutes: int,
+    *,
+    provider_slugs: Sequence[str] | None = None,
+) -> dict[str, str]:
+    """Build ``fixture_id -> ISO UTC cutoff`` at ``kickoff_utc - t_minus_minutes``."""
+    fx_dir = Path(silver_dir) / "fixtures"
+    if not fx_dir.exists():
+        return {}
+    parquet_files = sorted(fx_dir.glob("*.parquet"))
+    if not parquet_files:
+        return {}
+    frames = [pl.read_parquet(p).cast(FIXTURES_SCHEMA) for p in parquet_files]
+    fx_df = pl.concat(frames, how="vertical")
+    if provider_slugs:
+        fx_df = fx_df.filter(pl.col("provider_slug").is_in(list(provider_slugs)))
+    if fx_df.height == 0:
+        return {}
+    fx_df = fx_df.sort("ingested_at_utc").unique(subset=["fixture_id"], keep="last")
+    cutoffs: dict[str, str] = {}
+    for row in fx_df.select("fixture_id", "kickoff_utc").iter_rows(named=True):
+        cutoffs[str(row["fixture_id"])] = add_seconds_utc_iso(
+            str(row["kickoff_utc"]), -t_minus_minutes * 60
+        )
+    return cutoffs
+
+
 def safe_segment(raw: str) -> str:
     """Sanitize a path segment for cross-platform Windows/POSIX filenames."""
     return re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("._-") or "item"
@@ -505,7 +552,7 @@ def shadow_orders_to_df(orders: Sequence[ShadowOrderRecord]) -> pl.DataFrame:
             "pin_odds": float(o.pin_odds) if o.pin_odds is not None else None,
             "pin_ratio": float(o.pin_ratio) if o.pin_ratio is not None else None,
             "stake_units": float(o.stake_units),
-            "decision_as_of_utc": format_utc_iso(o.decision_as_of_utc),
+            "decision_as_of_utc": format_cutoff_or_iso(o.decision_as_of_utc),
             "bookmaker_clone_of": o.bookmaker_clone_of,
             "feed_delay_sec": int(o.feed_delay_sec),
             "status": o.status,
@@ -639,34 +686,27 @@ def query_asof_odds(
     if not parquet_files:
         return pl.DataFrame(schema=ODDS_TICKS_SCHEMA)
 
-    cutoff_iso = format_utc_iso(decision_as_of_utc)
+    t_minus_min = parse_t_minus_minutes(decision_as_of_utc)
     file_list_sql = ", ".join(_sql_quote(p.as_posix()) for p in parquet_files)
-
-    pre_filters: list[str] = [
-        f"CAST(available_from_utc AS TIMESTAMPTZ) <= CAST({_sql_quote(cutoff_iso)} AS TIMESTAMPTZ)"
-    ]
-    if fixture_ids:
-        pre_filters.append(f"fixture_id IN ({_sql_in_list(fixture_ids)})")
-    if league_codes:
-        pre_filters.append(f"league_code IN ({_sql_in_list(league_codes)})")
-    if market_keys:
-        pre_filters.append(f"market_key IN ({_sql_in_list(market_keys)})")
-    if provider_slugs:
-        pre_filters.append(f"provider_slug IN ({_sql_in_list(provider_slugs)})")
-    pre_where = " AND ".join(pre_filters)
-
-    post_filters: list[str] = ["rn_desc = 1"]
-    if exclude_suspended:
-        post_filters.append("is_active = TRUE")
-        post_filters.append("is_suspended = FALSE")
-    if not include_inactive_bookmakers:
-        post_filters.append("bookmaker_is_active = TRUE")
-    if dedupe_clones:
-        post_filters.append("(clone_of IS NULL OR TRIM(clone_of) = '')")
-    post_where = " AND ".join(post_filters)
-
     cols = ", ".join(ODDS_TICKS_SCHEMA.keys())
-    sql = f"""
+
+    if t_minus_min is None:
+        cutoff_iso = format_utc_iso(decision_as_of_utc)
+        pre_filters: list[str] = [
+            "CAST(available_from_utc AS TIMESTAMPTZ) <= "
+            f"CAST({_sql_quote(cutoff_iso)} AS TIMESTAMPTZ)"
+        ]
+        if fixture_ids:
+            pre_filters.append(f"fixture_id IN ({_sql_in_list(fixture_ids)})")
+        if league_codes:
+            pre_filters.append(f"league_code IN ({_sql_in_list(league_codes)})")
+        if market_keys:
+            pre_filters.append(f"market_key IN ({_sql_in_list(market_keys)})")
+        if provider_slugs:
+            pre_filters.append(f"provider_slug IN ({_sql_in_list(provider_slugs)})")
+        pre_where = " AND ".join(pre_filters)
+
+        ordered_cte = f"""
         WITH ordered_ticks AS (
             SELECT
                 {cols},
@@ -682,7 +722,75 @@ def query_asof_odds(
                 COALESCE(line, -9999.0) ASC,
                 outcome_key ASC,
                 bookmaker_slug ASC
+        )"""
+    else:
+        fx_dir = Path(silver_dir) / "fixtures"
+        fx_files = sorted(fx_dir.glob("*.parquet")) if fx_dir.exists() else []
+        if not fx_files:
+            return pl.DataFrame(schema=ODDS_TICKS_SCHEMA)
+        fx_list_sql = ", ".join(_sql_quote(p.as_posix()) for p in fx_files)
+        t_cols = ", ".join(f"t.{c}" for c in ODDS_TICKS_SCHEMA.keys())
+        pre_filters = [
+            f"CAST(t.available_from_utc AS TIMESTAMPTZ) <= "
+            f"(CAST(f.kickoff_utc AS TIMESTAMPTZ) - INTERVAL '{t_minus_min} minutes')"
+        ]
+        if fixture_ids:
+            pre_filters.append(f"t.fixture_id IN ({_sql_in_list(fixture_ids)})")
+        if league_codes:
+            pre_filters.append(f"t.league_code IN ({_sql_in_list(league_codes)})")
+        if market_keys:
+            pre_filters.append(f"t.market_key IN ({_sql_in_list(market_keys)})")
+        if provider_slugs:
+            pre_filters.append(f"t.provider_slug IN ({_sql_in_list(provider_slugs)})")
+        pre_where = " AND ".join(pre_filters)
+
+        ordered_cte = f"""
+        WITH fixtures_dedup AS (
+            SELECT provider_slug, fixture_id, kickoff_utc
+            FROM (
+                SELECT
+                    provider_slug,
+                    fixture_id,
+                    kickoff_utc,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY provider_slug, fixture_id
+                        ORDER BY CAST(ingested_at_utc AS TIMESTAMPTZ) DESC
+                    ) AS rn_fx
+                FROM read_parquet([{fx_list_sql}], union_by_name=true)
+            )
+            WHERE rn_fx = 1
         ),
+        ordered_ticks AS (
+            SELECT
+                {t_cols},
+                CAST(t.created_at_utc AS TIMESTAMPTZ) AS _created_ts,
+                CAST(t.ingested_at_utc AS TIMESTAMPTZ) AS _ingested_ts
+            FROM read_parquet([{file_list_sql}], union_by_name=true) AS t
+            INNER JOIN fixtures_dedup AS f
+                ON t.provider_slug = f.provider_slug AND t.fixture_id = f.fixture_id
+            WHERE {pre_where}
+            ORDER BY
+                CAST(t.created_at_utc AS TIMESTAMPTZ) ASC,
+                CAST(t.ingested_at_utc AS TIMESTAMPTZ) ASC,
+                t.fixture_id ASC,
+                t.market_key ASC,
+                COALESCE(t.line, -9999.0) ASC,
+                t.outcome_key ASC,
+                t.bookmaker_slug ASC
+        )"""
+
+    post_filters: list[str] = ["rn_desc = 1"]
+    if exclude_suspended:
+        post_filters.append("is_active = TRUE")
+        post_filters.append("is_suspended = FALSE")
+    if not include_inactive_bookmakers:
+        post_filters.append("bookmaker_is_active = TRUE")
+    if dedupe_clones:
+        post_filters.append("(clone_of IS NULL OR TRIM(clone_of) = '')")
+    post_where = " AND ".join(post_filters)
+
+    sql = f"""
+        {ordered_cte},
         ranked AS (
             SELECT
                 {cols},

@@ -39,7 +39,9 @@ from t60_lab.quant import (
     settle_totals_profit,
 )
 from t60_lab.storage import (
-    format_utc_iso,
+    format_cutoff_or_iso,
+    load_fixture_cutoffs,
+    parse_t_minus_minutes,
     query_asof_odds,
     shadow_orders_to_df,
     write_parquet_atomic,
@@ -101,7 +103,7 @@ def make_idempotency_key(
             market_key,
             line_str,
             outcome_key,
-            format_utc_iso(decision_as_of_utc),
+            format_cutoff_or_iso(decision_as_of_utc),
         )
     )
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
@@ -218,6 +220,10 @@ class PriceShopStrategy:
         max_pin_ratio: float = 1.25,
         kelly_fraction: float = 0.20,
         max_nav_cap: float = 0.02,
+        fixture_cutoffs: Mapping[str, str] | None = None,
+        allowed_bookmakers: Sequence[str] | None = None,
+        excluded_bookmakers: Sequence[str] | None = None,
+        max_orders_per_fixture_market: int | None = None,
     ) -> tuple[list[ShadowOrderRecord], StrategyDiagnostics]:
         if asof_df.height == 0:
             return [], StrategyDiagnostics()
@@ -227,6 +233,21 @@ class PriceShopStrategy:
         if not math.isfinite(max_pin_ratio) or max_pin_ratio <= 0.0:
             raise ValueError(f"max_pin_ratio must be finite and > 0, got {max_pin_ratio!r}")
         eff_pin_ratio = float(max_pin_ratio)
+        if max_orders_per_fixture_market is not None and max_orders_per_fixture_market < 1:
+            raise ValueError(
+                "max_orders_per_fixture_market must be >= 1, "
+                f"got {max_orders_per_fixture_market!r}"
+            )
+        allowed_books = (
+            {b.strip() for b in allowed_bookmakers if b and b.strip()}
+            if allowed_bookmakers is not None
+            else None
+        )
+        excluded_books = (
+            {b.strip() for b in excluded_bookmakers if b and b.strip()}
+            if excluded_bookmakers is not None
+            else set()
+        )
 
         # Group rows by (fixture_id, market_key, line)
         groups: dict[tuple[str, str, float | None], list[dict[str, Any]]] = {}
@@ -287,6 +308,11 @@ class PriceShopStrategy:
                 for r in rows:
                     if str(r["outcome_key"]) != outcome_key:
                         continue
+                    book_slug = str(r["bookmaker_slug"])
+                    if allowed_books is not None and book_slug not in allowed_books:
+                        continue
+                    if book_slug in excluded_books:
+                        continue
                     if not r.get("is_active", True) or r.get("is_suspended", False):
                         suspended_count += 1
                     o_val = r.get("decimal_odds")
@@ -319,6 +345,9 @@ class PriceShopStrategy:
                 if stake <= 0.0:
                     continue
 
+                eff_decision_utc = format_cutoff_or_iso(
+                    (fixture_cutoffs or {}).get(fixture_id, decision_as_of_utc)
+                )
                 idem_key = make_idempotency_key(
                     experiment_id=experiment_id,
                     variant_id=variant_id,
@@ -326,7 +355,7 @@ class PriceShopStrategy:
                     market_key=market_key,
                     line=line_val,
                     outcome_key=outcome_key,
-                    decision_as_of_utc=decision_as_of_utc,
+                    decision_as_of_utc=eff_decision_utc,
                 )
                 orders.append(
                     ShadowOrderRecord(
@@ -349,12 +378,30 @@ class PriceShopStrategy:
                         pin_odds=pin_o,
                         pin_ratio=best_odds / pin_o,
                         stake_units=stake,
-                        decision_as_of_utc=format_utc_iso(decision_as_of_utc),
+                        decision_as_of_utc=eff_decision_utc,
                         bookmaker_clone_of=best_row.get("clone_of"),
                         feed_delay_sec=int(best_row.get("feed_delay_sec") or 0),
                         status="SHADOW_PAPER",
                     )
                 )
+
+        if max_orders_per_fixture_market is not None and orders:
+            grouped_orders: dict[tuple[str, str], list[ShadowOrderRecord]] = {}
+            for order in orders:
+                grouped_orders.setdefault((order.fixture_id, order.market_key), []).append(order)
+            capped_orders: list[ShadowOrderRecord] = []
+            for key in sorted(grouped_orders):
+                ranked = sorted(
+                    grouped_orders[key],
+                    key=lambda o: (
+                        -o.edge,
+                        o.line if o.line is not None else 0.0,
+                        o.outcome_key,
+                        o.bookmaker_slug,
+                    ),
+                )
+                capped_orders.extend(ranked[:max_orders_per_fixture_market])
+            orders = capped_orders
 
         return orders, StrategyDiagnostics(
             clone_filtered_count=clone_count,
@@ -444,6 +491,9 @@ class VariantConfig:
     max_nav_cap: float = 0.02
     market_keys: tuple[str, ...] | None = None
     league_codes: tuple[str, ...] | None = None
+    allowed_bookmakers: tuple[str, ...] | None = None
+    excluded_bookmakers: tuple[str, ...] | None = None
+    max_orders_per_fixture_market: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -494,6 +544,14 @@ def load_experiment_config(path: Path) -> ExperimentConfig:
             raise ValueError(f"Invalid variant entry: {item!r}")
         m_keys = item.get("market_keys")
         l_codes = item.get("league_codes")
+        allow_b = item.get("allowed_bookmakers")
+        excl_b = item.get("excluded_bookmakers")
+        max_per_fm_raw = item.get("max_orders_per_fixture_market")
+        max_per_fm = int(max_per_fm_raw) if max_per_fm_raw is not None else None
+        if max_per_fm is not None and max_per_fm < 1:
+            raise ValueError(
+                f"max_orders_per_fixture_market must be >= 1, got {max_per_fm!r}"
+            )
         variants.append(
             VariantConfig(
                 variant_id=str(item["variant_id"]),
@@ -511,6 +569,9 @@ def load_experiment_config(path: Path) -> ExperimentConfig:
                 max_nav_cap=float(item.get("max_nav_cap", 0.02)),
                 market_keys=tuple(str(x) for x in m_keys) if m_keys else None,
                 league_codes=tuple(str(x) for x in l_codes) if l_codes else None,
+                allowed_bookmakers=tuple(str(x) for x in allow_b) if allow_b is not None else None,
+                excluded_bookmakers=tuple(str(x) for x in excl_b) if excl_b is not None else None,
+                max_orders_per_fixture_market=max_per_fm,
             )
         )
     return ExperimentConfig(
@@ -568,6 +629,49 @@ def _compute_order_clv(
     return closing_line_value(order.odds_taken, p_close)
 
 
+def _derive_sharp_closing_probs(
+    close_df: pl.DataFrame,
+    model: ProbabilityModel,
+    sharp_book_slug: str = "pinnacle+30",
+) -> dict[tuple[str, str, float | None, str], float]:
+    """Devig sharp closing odds into ``(fixture_id, market_key, line, outcome) -> prob``."""
+    if close_df.height == 0:
+        return {}
+    groups: dict[tuple[str, str, float | None], list[dict[str, Any]]] = {}
+    for row in close_df.iter_rows(named=True):
+        m_key = str(row["market_key"])
+        line_raw = row["line"]
+        line_val = float(line_raw) if line_raw is not None else None
+        groups.setdefault((str(row["fixture_id"]), m_key, line_val), []).append(row)
+
+    probs_map: dict[tuple[str, str, float | None, str], float] = {}
+    for (fixture_id, market_key, line_val), rows in groups.items():
+        expected = _expected_outcomes_for_market(market_key)
+        if expected is None:
+            continue
+        sharp_rows: dict[str, dict[str, Any]] = {}
+        for ref_slug in (sharp_book_slug, "pinnacle+30", "pinnacle"):
+            candidate = {
+                str(r["outcome_key"]): r
+                for r in rows
+                if str(r["bookmaker_slug"]) == ref_slug
+                and r["decimal_odds"] is not None
+                and float(r["decimal_odds"]) > 1.0
+            }
+            if all(k in candidate for k in expected):
+                sharp_rows = candidate
+                break
+        if not sharp_rows:
+            continue
+        sharp_odds = [float(sharp_rows[k]["decimal_odds"]) for k in expected]
+        if not all(math.isfinite(o) and o > 1.0 for o in sharp_odds):
+            continue
+        fair_vec = model.fair_probs(sharp_odds)
+        for out_k, p_val in zip(expected, fair_vec, strict=True):
+            probs_map[(fixture_id, market_key, line_val, out_k)] = float(p_val)
+    return probs_map
+
+
 def run_ab_experiment(
     config: ExperimentConfig,
     silver_dir: Path,
@@ -589,7 +693,8 @@ def run_ab_experiment(
     cutoff = decision_as_of_utc or config.decision_as_of_utc
     if not cutoff:
         raise ValueError("decision_as_of_utc must be provided either via argument or config")
-    cutoff_iso = format_utc_iso(cutoff)
+    cutoff_spec = format_cutoff_or_iso(cutoff)
+    t_minus_min = parse_t_minus_minutes(cutoff_spec)
     cfg_hash = config.config_hash
     sha = git_sha or get_git_sha()
 
@@ -608,7 +713,7 @@ def run_ab_experiment(
         )
         raw_asof_df = query_asof_odds(
             silver_dir,
-            cutoff_iso,
+            cutoff_spec,
             dedupe_clones=False,
             exclude_suspended=variant.exclude_suspended,
             league_codes=variant.league_codes,
@@ -624,22 +729,46 @@ def run_ab_experiment(
             asof_df = raw_asof_df
             clones_filtered = 0
 
-        raw_orders, diag = strategy.evaluate(
-            asof_df,
-            model,
-            experiment_id=config.experiment_id,
-            variant_id=variant.variant_id,
-            provider_slug=variant.provider,
-            config_hash=cfg_hash,
-            git_sha=sha,
-            decision_as_of_utc=cutoff_iso,
-            sharp_book_slug=variant.sharp_book_slug,
-            odds_cap=variant.odds_cap,
-            min_edge=variant.min_edge,
-            max_pin_ratio=variant.max_pin_ratio,
-            kelly_fraction=variant.kelly_fraction,
-            max_nav_cap=variant.max_nav_cap,
-        )
+        eval_kwargs: dict[str, Any] = {
+            "experiment_id": config.experiment_id,
+            "variant_id": variant.variant_id,
+            "provider_slug": variant.provider,
+            "config_hash": cfg_hash,
+            "git_sha": sha,
+            "decision_as_of_utc": cutoff_spec,
+            "sharp_book_slug": variant.sharp_book_slug,
+            "odds_cap": variant.odds_cap,
+            "min_edge": variant.min_edge,
+            "max_pin_ratio": variant.max_pin_ratio,
+            "kelly_fraction": variant.kelly_fraction,
+            "max_nav_cap": variant.max_nav_cap,
+        }
+        if isinstance(strategy, PriceShopStrategy):
+            eval_kwargs["allowed_bookmakers"] = variant.allowed_bookmakers
+            eval_kwargs["excluded_bookmakers"] = variant.excluded_bookmakers
+            eval_kwargs["max_orders_per_fixture_market"] = variant.max_orders_per_fixture_market
+            if t_minus_min is not None:
+                eval_kwargs["fixture_cutoffs"] = load_fixture_cutoffs(
+                    silver_dir, t_minus_min, provider_slugs=provider_filter
+                )
+
+        raw_orders, diag = strategy.evaluate(asof_df, model, **eval_kwargs)
+
+        if closing_probs is not None:
+            eff_closing: Mapping[tuple[str, str, float | None, str], float] | None = closing_probs
+        elif t_minus_min is not None and t_minus_min > 1:
+            close_df = query_asof_odds(
+                silver_dir,
+                "T-1m",
+                dedupe_clones=True,
+                exclude_suspended=True,
+                league_codes=variant.league_codes,
+                market_keys=variant.market_keys,
+                provider_slugs=provider_filter,
+            )
+            eff_closing = _derive_sharp_closing_probs(close_df, model, variant.sharp_book_slug)
+        else:
+            eff_closing = None
 
         enriched_orders: list[ShadowOrderRecord] = []
         profits: list[float] = []
@@ -647,7 +776,7 @@ def run_ab_experiment(
         for order in raw_orders:
             fx_outcome = outcomes.get(order.fixture_id) if outcomes else None
             settled = _settle_order_profit(order, fx_outcome)
-            clv_val = _compute_order_clv(order, closing_probs)
+            clv_val = _compute_order_clv(order, eff_closing)
             enriched = ShadowOrderRecord(
                 idempotency_key=order.idempotency_key,
                 experiment_id=order.experiment_id,
@@ -718,8 +847,38 @@ def run_ab_experiment(
         if target.exists():
             existing = pl.read_parquet(target).cast(SHADOW_LEDGER_SCHEMA)
             if new_ledger_df.height > 0:
-                combined = pl.concat([existing, new_ledger_df], how="vertical").unique(
-                    subset=["idempotency_key"], keep="first"
+                existing_keys = set(existing["idempotency_key"].to_list())
+                backfill_rows = new_ledger_df.filter(
+                    pl.col("idempotency_key").is_in(list(existing_keys))
+                    & pl.col("settled_profit").is_not_null()
+                )
+                if backfill_rows.height > 0:
+                    bf_map = {
+                        str(r["idempotency_key"]): r
+                        for r in backfill_rows.select(
+                            "idempotency_key", "status", "settled_profit", "clv"
+                        ).iter_rows(named=True)
+                    }
+                    updated_rows: list[dict[str, Any]] = []
+                    for r in existing.iter_rows(named=True):
+                        k = str(r["idempotency_key"])
+                        if r.get("settled_profit") is None and k in bf_map:
+                            bf = bf_map[k]
+                            r["status"] = bf["status"]
+                            r["settled_profit"] = bf["settled_profit"]
+                            if r.get("clv") is None and bf["clv"] is not None:
+                                r["clv"] = bf["clv"]
+                        updated_rows.append(r)
+                    existing = pl.DataFrame(updated_rows, schema=SHADOW_LEDGER_SCHEMA)
+                appended = new_ledger_df.filter(
+                    ~pl.col("idempotency_key").is_in(list(existing_keys))
+                )
+                combined = (
+                    pl.concat([existing, appended], how="vertical").unique(
+                        subset=["idempotency_key"], keep="first"
+                    )
+                    if appended.height > 0
+                    else existing
                 )
             else:
                 combined = existing

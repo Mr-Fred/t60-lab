@@ -25,6 +25,7 @@ from t60_lab.providers.oddspapi import (
     redact_api_key,
 )
 from t60_lab.registry import LINEUP_REGISTRY, ensure_builtins_registered
+from t60_lab.settlement import load_football_data_outcomes
 from t60_lab.storage import (
     PollManifest,
     QuotaExceededError,
@@ -124,6 +125,15 @@ def _cmd_record(args: argparse.Namespace) -> int:
     fixtures: list[FixtureRecord] = []
     all_ticks: list[OddsTickRecord] = []
     all_lineups: list[LineupSnapshotRecord] = []
+    total_ticks_count = 0
+    ticks_flushed = False
+    fixtures_flushed = False
+    partition_date = (
+        format_utc_iso(args.decision_as_of)[:10]
+        if args.decision_as_of
+        else utc_now().strftime("%Y-%m-%d")
+    )
+    canonical_only = not args.include_all_markets
     manifest = PollManifest.for_provider(data_dir, mode)
 
     if mode == "mock":
@@ -159,21 +169,55 @@ def _cmd_record(args: argparse.Namespace) -> int:
         live_provider = OddsPapiLiveProvider(session=session)
 
         if mode == "historical":
-            fixtures = hist_provider.fetch_fixtures(leagues=leagues, status_id=2)
+            fixtures = hist_provider.fetch_fixtures(
+                leagues=leagues,
+                status_id=2,
+                lookback_days=args.historical_lookback_days,
+            )
             if args.max_fixtures is not None:
                 fixtures = fixtures[: args.max_fixtures]
+            fx_path = write_silver_fixtures(silver_dir, fixtures, partition_date=partition_date)
+            fixtures_flushed = True
+            pending_ticks: list[OddsTickRecord] = []
             try:
-                for fx in fixtures:
+                for idx, fx in enumerate(fixtures, start=1):
                     if manifest.should_skip(mode, fx.fixture_id, "settled"):
+                        print(
+                            f"[historical] {idx}/{len(fixtures)} {fx.league_code} "
+                            f"{fx.fixture_id} (skipped: manifest)",
+                            file=sys.stderr,
+                            flush=True,
+                        )
                         continue
                     ticks = hist_provider.fetch_odds(
                         fx.fixture_id,
                         bookmakers=bookmakers,
                         league_code=fx.league_code,
+                        canonical_markets_only=canonical_only,
                     )
-                    all_ticks.extend(ticks)
+                    pending_ticks.extend(ticks)
+                    total_ticks_count += len(ticks)
                     manifest.record(mode, fx.fixture_id, "settled", "settled", persist=False)
+                    print(
+                        f"[historical] {idx}/{len(fixtures)} {fx.league_code} "
+                        f"{fx.fixture_id} (+{len(ticks)} ticks)",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    if idx % 5 == 0 and pending_ticks:
+                        write_silver_odds_ticks(
+                            silver_dir, pending_ticks, partition_date=partition_date
+                        )
+                        pending_ticks.clear()
+                        ticks_flushed = True
+                        manifest.save()
             finally:
+                if pending_ticks:
+                    write_silver_odds_ticks(
+                        silver_dir, pending_ticks, partition_date=partition_date
+                    )
+                    pending_ticks.clear()
+                    ticks_flushed = True
                 manifest.save()
         elif mode == "live":
             fixtures = live_provider.fetch_fixtures(leagues=leagues)
@@ -200,48 +244,79 @@ def _cmd_record(args: argparse.Namespace) -> int:
                 manifest.save()
         elif mode == "hybrid":
             # 7 req/mo discovery + 0-quota settled historical + optional 1-league live probe
-            hist_fixtures = hist_provider.fetch_fixtures(leagues=leagues, status_id=2)
+            hist_fixtures = hist_provider.fetch_fixtures(
+                leagues=leagues,
+                status_id=2,
+                lookback_days=args.historical_lookback_days,
+            )
             if args.max_fixtures is not None:
                 hist_fixtures = hist_fixtures[: args.max_fixtures]
             fixtures.extend(hist_fixtures)
+            fx_path = write_silver_fixtures(silver_dir, fixtures, partition_date=partition_date)
+            fixtures_flushed = True
+            pending_ticks = []
             try:
-                for fx in hist_fixtures:
+                for idx, fx in enumerate(hist_fixtures, start=1):
                     if manifest.should_skip(mode, fx.fixture_id, "settled"):
                         continue
-                    all_ticks.extend(
-                        hist_provider.fetch_odds(
-                            fx.fixture_id,
-                            bookmakers=bookmakers,
-                            league_code=fx.league_code,
-                        )
+                    ticks = hist_provider.fetch_odds(
+                        fx.fixture_id,
+                        bookmakers=bookmakers,
+                        league_code=fx.league_code,
+                        canonical_markets_only=canonical_only,
                     )
+                    pending_ticks.extend(ticks)
+                    total_ticks_count += len(ticks)
                     manifest.record(mode, fx.fixture_id, "settled", "settled", persist=False)
+                    print(
+                        f"[hybrid] {idx}/{len(hist_fixtures)} {fx.league_code} "
+                        f"{fx.fixture_id} (+{len(ticks)} ticks)",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    if idx % 5 == 0 and pending_ticks:
+                        write_silver_odds_ticks(
+                            silver_dir, pending_ticks, partition_date=partition_date
+                        )
+                        pending_ticks.clear()
+                        ticks_flushed = True
+                        manifest.save()
                 if args.live_league:
                     live_fixtures = live_provider.fetch_fixtures(leagues=[args.live_league])
                     if args.max_fixtures is not None:
                         live_fixtures = live_fixtures[: args.max_fixtures]
                     fixtures.extend(live_fixtures)
+                    fx_path = write_silver_fixtures(
+                        silver_dir, fixtures, partition_date=partition_date
+                    )
                     for fx in live_fixtures:
-                        all_ticks.extend(
-                            live_provider.fetch_odds(
-                                fx.fixture_id,
-                                bookmakers=bookmakers,
-                                league_code=fx.league_code,
-                            )
+                        live_ticks = live_provider.fetch_odds(
+                            fx.fixture_id,
+                            bookmakers=bookmakers,
+                            league_code=fx.league_code,
                         )
+                        pending_ticks.extend(live_ticks)
+                        total_ticks_count += len(live_ticks)
                         manifest.record(mode, fx.fixture_id, "live_probe", "done", persist=False)
             finally:
+                if pending_ticks:
+                    write_silver_odds_ticks(
+                        silver_dir, pending_ticks, partition_date=partition_date
+                    )
+                    pending_ticks.clear()
+                    ticks_flushed = True
                 manifest.save()
         else:
             raise ValueError(f"Unsupported record mode: {mode!r}")
 
-    partition_date = (
-        format_utc_iso(args.decision_as_of)[:10]
-        if args.decision_as_of
-        else utc_now().strftime("%Y-%m-%d")
-    )
-    fx_path = write_silver_fixtures(silver_dir, fixtures, partition_date=partition_date)
-    ticks_path = write_silver_odds_ticks(silver_dir, all_ticks, partition_date=partition_date)
+    if not fixtures_flushed:
+        fx_path = write_silver_fixtures(silver_dir, fixtures, partition_date=partition_date)
+    if ticks_flushed:
+        ticks_path = silver_dir / "odds_ticks" / f"{partition_date}.parquet"
+        ticks_recorded = total_ticks_count
+    else:
+        ticks_path = write_silver_odds_ticks(silver_dir, all_ticks, partition_date=partition_date)
+        ticks_recorded = len(all_ticks)
     lineups_path = (
         write_silver_lineups(silver_dir, all_lineups, partition_date=partition_date)
         if all_lineups
@@ -252,7 +327,7 @@ def _cmd_record(args: argparse.Namespace) -> int:
         "mode": mode,
         "leagues": leagues,
         "fixtures_recorded": len(fixtures),
-        "ticks_recorded": len(all_ticks),
+        "ticks_recorded": ticks_recorded,
         "lineups_recorded": len(all_lineups),
         "silver_fixtures_path": str(fx_path),
         "silver_ticks_path": str(ticks_path),
@@ -281,7 +356,21 @@ def _cmd_ab_test(args: argparse.Namespace) -> int:
         # Safe mock default only when every variant targets mock data.
         cutoff = MOCK_DEFAULT_DECISION_UTC
 
-    outcomes = MockOddsProvider.mock_outcomes() if args.use_mock_outcomes else None
+    settlement_audit: dict[str, Any] | None = None
+    if args.use_mock_outcomes:
+        outcomes: dict[str, Any] | None = MockOddsProvider.mock_outcomes()
+    elif args.settle_football_data:
+        provider_slugs = sorted(
+            {v.provider for v in cfg.variants if v.provider and v.provider not in ("*", "all")}
+        ) or None
+        outcomes, settlement_audit = load_football_data_outcomes(
+            silver_dir,
+            cache_dir=silver_dir.parent / "reference",
+            provider_slugs=provider_slugs,
+            refresh=args.refresh_scores,
+        )
+    else:
+        outcomes = None
     ledger_df, scorecard_df = run_ab_experiment(
         cfg,
         silver_dir,
@@ -290,35 +379,33 @@ def _cmd_ab_test(args: argparse.Namespace) -> int:
         ledger_path=ledger_path,
     )
 
+    out_payload: dict[str, Any] = {
+        "experiment_id": cfg.experiment_id,
+        "config_hash": cfg.config_hash,
+        "ledger_rows": ledger_df.height,
+        "scorecard": scorecard_df.to_dicts(),
+    }
+    if settlement_audit is not None:
+        out_payload["settlement"] = settlement_audit
+
     if args.out:
         out_path = Path(args.out)
         if out_path.suffix.lower() == ".parquet":
             write_parquet_atomic(scorecard_df, out_path)
         else:
-            write_json_atomic(
-                {
-                    "experiment_id": cfg.experiment_id,
-                    "config_hash": cfg.config_hash,
-                    "ledger_rows": ledger_df.height,
-                    "scorecard": scorecard_df.to_dicts(),
-                },
-                out_path,
-            )
+            write_json_atomic(out_payload, out_path)
 
-    print(
-        json.dumps(
-            {
-                "experiment_id": cfg.experiment_id,
-                "config_hash": cfg.config_hash,
-                "decision_as_of_utc": cutoff,
-                "ledger_path": str(ledger_path),
-                "ledger_rows": ledger_df.height,
-                "scorecard": scorecard_df.to_dicts(),
-            },
-            indent=2,
-            sort_keys=True,
-        )
-    )
+    stdout_payload = {
+        "experiment_id": cfg.experiment_id,
+        "config_hash": cfg.config_hash,
+        "decision_as_of_utc": cutoff,
+        "ledger_path": str(ledger_path),
+        "ledger_rows": ledger_df.height,
+        "scorecard": scorecard_df.to_dicts(),
+    }
+    if settlement_audit is not None:
+        stdout_payload["settlement"] = settlement_audit
+    print(json.dumps(stdout_payload, indent=2, sort_keys=True))
     return 0
 
 
@@ -383,6 +470,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--quota-stop-pct", type=float, default=0.85)
     p_rec.add_argument("--decision-as-of", default=None)
     p_rec.add_argument("--max-fixtures", type=int, default=None)
+    p_rec.add_argument("--historical-lookback-days", type=int, default=30)
+    p_rec.add_argument(
+        "--include-all-markets",
+        action="store_true",
+        help="Persist non-canonical market_* props/corners/halves into Silver.",
+    )
     p_rec.add_argument("--lineup-provider", default="null")
     p_rec.add_argument("--live-league", default="B1")
     p_rec.set_defaults(func=_cmd_record)
@@ -397,6 +490,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_ab.add_argument("--decision-as-of", default=None)
     p_ab.add_argument("--out", default=None)
     p_ab.add_argument("--use-mock-outcomes", action="store_true")
+    p_ab.add_argument(
+        "--settle-football-data",
+        action="store_true",
+        help="Fetch/cache free Football-Data.co.uk CSVs and settle shadow orders for realized ROI.",
+    )
+    p_ab.add_argument(
+        "--refresh-scores",
+        action="store_true",
+        help="Force re-download of cached Football-Data.co.uk score CSVs.",
+    )
     p_ab.set_defaults(func=_cmd_ab_test)
 
     p_stat = sub.add_parser(

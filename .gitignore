@@ -15,6 +15,12 @@ build/
 # Data and local database files
 data/raw/
 data/processed/
+data/bronze/
+data/silver/
+data/manifest/
+data/reference/
+data/experiments/
+data/logs/
 *.duckdb*
 
 # Jupyter

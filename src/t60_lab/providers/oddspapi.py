@@ -79,6 +79,7 @@ DEFAULT_BOOKMAKER_SLUGS: tuple[str, ...] = (
     "williamhill",
     "betway",
 )
+SINGLE_OUTCOME_HISTORICAL_BOOKS: frozenset[str] = frozenset({"betfair-ex"})
 EXTERNAL_PROVIDER_KEYS: tuple[str, ...] = (
     "betradarId",
     "sofascoreId",
@@ -206,6 +207,10 @@ def _parse_market_meta(
     if market_catalog and market_id in market_catalog:
         info = market_catalog[market_id]
         name = str(info.get("marketName") or info.get("name") or "").lower()
+        period = str(info.get("period") or "").strip().lower()
+        stat_type = str(info.get("statType") or "").strip().lower()
+        market_type = str(info.get("marketType") or "").strip().lower()
+        player_prop = bool(info.get("playerProp", False))
         handicap = info.get("handicap")
         line_val: float | None = None
         if handicap is not None:
@@ -213,9 +218,31 @@ def _parse_market_meta(
                 line_val = float(handicap)
             except (TypeError, ValueError):
                 line_val = None
+        if (
+            player_prop
+            or (period and period != "fulltime")
+            or (stat_type and stat_type != "score")
+        ):
+            return f"market_{market_id}", line_val
+        if market_type:
+            if market_type == "spreads" and "asian" in name:
+                return "ah", line_val if line_val is not None else _extract_numeric_line(name)
+            if market_type == "totals":
+                eff_line = line_val if line_val is not None else _extract_numeric_line(name)
+                if eff_line is not None:
+                    return f"ou_{eff_line:g}", eff_line
+            if market_type == "bothteamsscore":
+                return "btts", None
+            if market_type == "1x2":
+                return "1x2", None
+            return f"market_{market_id}", line_val
         if "asian" in name and "handicap" in name:
             return "ah", line_val if line_val is not None else _extract_numeric_line(name)
-        if "over/under" in name or "totals" in name or "total goals" in name:
+        if (
+            any(tok in name for tok in ("over/under", "over under", "totals", "total goals"))
+            and "team 1" not in name
+            and "team 2" not in name
+        ):
             eff_line = line_val if line_val is not None else _extract_numeric_line(name)
             if eff_line is not None:
                 return f"ou_{eff_line:g}", eff_line
@@ -227,6 +254,22 @@ def _parse_market_meta(
             return "1x2", None
         return f"market_{market_id}", line_val
     return f"market_{market_id}", None
+
+
+def _catalog_outcome_label(
+    market_id: str,
+    outcome_id: str,
+    market_catalog: dict[str, dict[str, Any]] | None,
+) -> str:
+    if not market_catalog or market_id not in market_catalog:
+        return ""
+    outcomes = market_catalog[market_id].get("outcomes")
+    if not isinstance(outcomes, list):
+        return ""
+    for item in outcomes:
+        if isinstance(item, dict) and str(item.get("outcomeId")) == outcome_id:
+            return str(item.get("outcomeName") or "")
+    return ""
 
 
 def _normalize_outcome_key(market_key: str, outcome_id: str, outcome_label: str = "") -> str:
@@ -382,11 +425,16 @@ def parse_oddspapi_historical_odds(
     bookmaker_catalog: dict[str, BookmakerMeta] | None = None,
     market_catalog: dict[str, dict[str, Any]] | None = None,
     source_endpoint: str = "/v4/historical-odds",
+    canonical_markets_only: bool = False,
 ) -> list[OddsTickRecord]:
     """Normalize OddsPapi ``GET /v4/historical-odds`` payload into ascending-sorted ticks."""
     now_iso = format_utc_iso(utc_now())
     catalog = bookmaker_catalog or {}
-    book_odds = payload.get("bookmakerOdds")
+    book_odds = (
+        payload.get("bookmakerOdds")
+        if "bookmakerOdds" in payload
+        else payload.get("bookmakers")
+    )
     if not isinstance(book_odds, dict):
         return []
 
@@ -407,6 +455,8 @@ def parse_oddspapi_historical_odds(
             if not isinstance(market_blob, dict):
                 continue
             m_key, m_line = _parse_market_meta(str(market_id), market_catalog)
+            if canonical_markets_only and m_key.startswith("market_"):
+                continue
             outcomes = market_blob.get("outcomes") or {}
             if not isinstance(outcomes, dict):
                 continue
@@ -414,7 +464,9 @@ def parse_oddspapi_historical_odds(
             for outcome_id, outcome_blob in outcomes.items():
                 if not isinstance(outcome_blob, dict):
                     continue
-                out_label = str(outcome_blob.get("outcomeName") or "")
+                out_label = str(outcome_blob.get("outcomeName") or "") or _catalog_outcome_label(
+                    str(market_id), str(outcome_id), market_catalog
+                )
                 out_key = _normalize_outcome_key(m_key, str(outcome_id), out_label)
                 players = outcome_blob.get("players")
                 raw_entries = players.get("0") if isinstance(players, dict) else None
@@ -491,7 +543,7 @@ class _OddsPapiSession:
         quota_stop_pct: float = 0.85,
         sleep_fn: Callable[[float], None] = time.sleep,
         clock_fn: Callable[[], float] = time.monotonic,
-        timeout: float = 25.0,
+        timeout: float = 60.0,
         max_retries_429: int = 2,
     ) -> None:
         self._api_key = (api_key or os.environ.get("ODDSPAPI_API_KEY", "")).strip()
@@ -536,6 +588,7 @@ class _OddsPapiSession:
         etag: str | None = None,
         zero_quota: bool = False,
         archive_name: str | None = None,
+        allow_404: bool = False,
     ) -> tuple[Any | None, int, str | None]:
         """Perform a rate-limited OddsPapi v4 GET request.
 
@@ -565,12 +618,20 @@ class _OddsPapiSession:
                 else:
                     with httpx.Client(timeout=self._timeout) as temp_client:
                         resp = temp_client.get(url, params=query, headers=headers)
+            except httpx.TimeoutException as exc:
+                if attempt < self._max_retries_429:
+                    self._sleep(2.0 * (attempt + 1))
+                    continue
+                raise RuntimeError(redact_api_key(str(exc))) from None
             except httpx.HTTPError as exc:
                 raise RuntimeError(redact_api_key(str(exc))) from None
 
             resp_etag = resp.headers.get("etag") or resp.headers.get("ETag")
             if resp.status_code == 304:
                 return None, 304, resp_etag or etag
+
+            if resp.status_code == 404 and allow_404:
+                return None, 404, resp_etag
 
             if resp.status_code == 429:
                 body: dict[str, Any] = {}
@@ -599,6 +660,9 @@ class _OddsPapiSession:
                         continue
                     except ValueError:
                         pass
+                if attempt < self._max_retries_429:
+                    self._sleep(5.0 * (attempt + 1))
+                    continue
                 raise QuotaExceededError(redact_api_key(f"OddsPapi 429 rate limited on {endpoint}"))
 
             if resp.status_code >= 400:
@@ -773,6 +837,7 @@ class OddsPapiHistoricalProvider:
         leagues: Sequence[str] = PRIORITY_LEAGUES,
         *,
         status_id: int | None = 2,
+        lookback_days: int | None = None,
         **kwargs: Any,
     ) -> list[FixtureRecord]:
         fixtures: list[FixtureRecord] = []
@@ -793,6 +858,11 @@ class OddsPapiHistoricalProvider:
                     provider_slug=self.slug,
                 )
             )
+        if status_id == 2:
+            fixtures.sort(key=lambda fx: format_utc_iso(fx.kickoff_utc), reverse=True)
+        if lookback_days is not None and lookback_days > 0:
+            cutoff_iso = add_seconds_utc_iso(format_utc_iso(utc_now()), -lookback_days * 86400)
+            fixtures = [fx for fx in fixtures if format_utc_iso(fx.kickoff_utc) >= cutoff_iso]
         return fixtures
 
     def fetch_odds(
@@ -802,6 +872,8 @@ class OddsPapiHistoricalProvider:
         *,
         league_code: str = "",
         window_key: str = "settled",
+        exchange_outcome_ids: Sequence[str] = (),
+        canonical_markets_only: bool = False,
         **kwargs: Any,
     ) -> list[OddsTickRecord]:
         catalog = self.session.load_bookmakers()
@@ -810,9 +882,26 @@ class OddsPapiHistoricalProvider:
         if self.dedupe_clones:
             selected_books = filter_non_clone_bookmakers(selected_books, catalog)
 
+        batchable_books = [b for b in selected_books if b not in SINGLE_OUTCOME_HISTORICAL_BOOKS]
+        single_outcome_books = [b for b in selected_books if b in SINGLE_OUTCOME_HISTORICAL_BOOKS]
+
         all_ticks: list[OddsTickRecord] = []
-        for idx, batch in enumerate(chunk_bookmakers(selected_books, batch_size=3)):
-            batch_key = f"{window_key}_b{idx}"
+        requests_plan: list[tuple[str, dict[str, Any]]] = [
+            (f"{window_key}_b{idx}", {"fixtureId": fixture_id, "bookmakers": ",".join(batch)})
+            for idx, batch in enumerate(chunk_bookmakers(batchable_books, batch_size=3))
+        ]
+        for book in single_outcome_books:
+            for oid in exchange_outcome_ids:
+                oid_clean = str(oid).strip()
+                if oid_clean:
+                    requests_plan.append(
+                        (
+                            f"{window_key}_{book}_{oid_clean}",
+                            {"fixtureId": fixture_id, "bookmakers": book, "outcomeId": oid_clean},
+                        )
+                    )
+
+        for batch_key, req_params in requests_plan:
             etag = (
                 self.session.manifest.get_etag("oddspapi", fixture_id, batch_key)
                 if self.session.manifest is not None
@@ -820,21 +909,27 @@ class OddsPapiHistoricalProvider:
             )
             payload, http_status, resp_etag = self.session.request_json(
                 "/v4/historical-odds",
-                {"fixtureId": fixture_id, "bookmakers": ",".join(batch)},
+                req_params,
                 etag=etag,
                 zero_quota=True,
                 archive_name="v4_historical_odds",
+                allow_404=True,
             )
             if self.session.manifest is not None:
+                status_label = (
+                    "not_modified"
+                    if http_status == 304
+                    else ("not_found" if http_status == 404 else "settled")
+                )
                 self.session.manifest.record(
                     "oddspapi",
                     fixture_id,
                     batch_key,
-                    "not_modified" if http_status == 304 else "settled",
+                    status_label,
                     etag=resp_etag,
                     http_status=http_status,
                 )
-            if http_status == 304 or not isinstance(payload, dict):
+            if http_status in (304, 404) or not isinstance(payload, dict):
                 continue
             all_ticks.extend(
                 parse_oddspapi_historical_odds(
@@ -844,6 +939,7 @@ class OddsPapiHistoricalProvider:
                     provider_slug=self.slug,
                     bookmaker_catalog=catalog,
                     market_catalog=markets,
+                    canonical_markets_only=canonical_markets_only,
                 )
             )
         return normalize_and_sort_ticks(all_ticks)

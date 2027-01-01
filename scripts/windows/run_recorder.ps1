@@ -18,7 +18,9 @@ param(
 
     [string]$LiveLeague = "B1",
 
-    [string]$LineupProvider = "null"
+    [string]$LineupProvider = "null",
+
+    [int]$HistoricalLookbackDays = 10
 )
 
 $ErrorActionPreference = "Stop"
@@ -30,17 +32,38 @@ if (-not (Test-Path $PythonExe)) {
     throw "Missing virtualenv Python at $PythonExe. Run 'uv sync --locked' first."
 }
 
+$ResolvedDataDir = if ([System.IO.Path]::IsPathRooted($DataDir)) {
+    $DataDir
+} else {
+    Join-Path $RepoRoot $DataDir
+}
+$LogDir = Join-Path $ResolvedDataDir "logs"
+New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+$LogFile = Join-Path $LogDir ("recorder_" + (Get-Date -Format "yyyy-MM-dd") + ".log")
+
 Push-Location $RepoRoot
 try {
-    & $PythonExe -m t60_lab.cli record `
-        --mode $Mode `
-        --data-dir $DataDir `
-        --leagues $Leagues `
-        --quota-stop-pct $QuotaStopPct `
-        --live-league $LiveLeague `
-        --lineup-provider $LineupProvider
-    if ($LASTEXITCODE -ne 0) {
-        exit $LASTEXITCODE
+    $exitCode = 0
+    $prevErrorAction = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $PythonExe -m t60_lab.cli record `
+            --mode $Mode `
+            --data-dir $DataDir `
+            --leagues $Leagues `
+            --quota-stop-pct $QuotaStopPct `
+            --live-league $LiveLeague `
+            --lineup-provider $LineupProvider `
+            --historical-lookback-days $HistoricalLookbackDays 2>&1 |
+            ForEach-Object { "$_" } |
+            Tee-Object -FilePath $LogFile -Append
+        $exitCode = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $prevErrorAction
+    }
+    if ($exitCode -ne 0) {
+        exit $exitCode
     }
 }
 finally {
